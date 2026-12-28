@@ -1,14 +1,16 @@
 # tilelink-tester
 
-## Commands to run chipyard sims (run in sims/vcs):
+A TileLink client driven from C++ over DPI, with a scoreboard that checks every response.
+Usage, options and checking rules: [docs/tlt.md](docs/tlt.md).
 
-_TO RUN IN DEBUG MODE:_
-make run-binary MODEL=TesterDebugHarness MODEL\_PACKAGE=tlt TOP=TileLinkTester CONFIG=DebugTLTConfig0 CONFIG\_PACKAGE=tlt BINARY=$RISCV/riscv64-unknown-elf/share/riscv-tests/isa/rv64ui-p-simple EXTRA\_SIM\_FLAGS='+tltestfile=/path/to/generators/tilelink-tester/src/main/resources/tilelink-tester/csrc/dataset.txt'
+Quick start (in `sims/vcs`), self-test against a TLRAM:
 
-_TO RUN ON THE LPDDR-GENERATOR:_
-make MODEL=TLTestHarness MODEL_PACKAGE=ddr CONFIG=DDRTLTConfig CONFIG_PACKAGE=ddr BINARY=$RISCV/riscv64-unknown-elf/share/riscv-tests/isa/rv64ui-p-simple run-binary TOP=TLDDRTester CLOCK_PERIOD=5.0 EXTRA_SIM_FLAGS='+tltestfile=[PATH TO DATASET FILE]'
+```
+make MODEL=TLTRAMHarness MODEL_PACKAGE=tlt TOP=TLTRAMTester CONFIG=TLTRAMConfig CONFIG_PACKAGE=tlt
+./simv-tlt-TLTRAMConfig +permissive +tlt_test=random +permissive-off none
+```
 
-***^ replace the path to the dataset.txt file with the path on your machine***
+The trace files below still run unchanged: pass `+tltestfile=<file>`.
 
 ## All dataset files ought to be configured as follows:
 

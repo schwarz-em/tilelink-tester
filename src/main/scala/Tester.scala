@@ -2,73 +2,81 @@ package tlt
 
 import chisel3._
 import chisel3.util._
+
+import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tilelink._
-import org.chipsalliance.cde.config.{Parameters, Field}
-import freechips.rocketchip.util._
 
-case object TesterParamsKey extends Field[TesterParams]
+// TL-UL client driven by a DPI request generator and scoreboard (csrc/tlt.cc). See docs/tlt.md.
 
-trait HasTesterParams {
-  implicit val p: Parameters
-  def tParams: TesterParams = p(TesterParamsKey)
-
-  def lgBeatBytes = log2Up(tParams.beatBytes)
-  def idBits = log2Up(tParams.maxInflight)
-}
-
-case class TesterParams (
-  maxInflight: Int = 1,
-  addrWidth: Int = 64,
-  dataWidth: Int = 32,
-  beatBytes: Int
+case class TLTParams(
+  name: String = "tlt",
+  nSources: Int = 8,
+  region: Option[AddressSet] = None,         // test region; None: the first manager's first address set
+  defaults: Map[String, String] = Map.empty  // option defaults, overridden by +tlt_<key>= plusargs
 )
 
-abstract class TesterBundle(implicit val p: Parameters) extends ParameterizedBundle()(p) with HasTesterParams
+class TileLinkTester(params: TLTParams, port: Int = 0)(implicit p: Parameters) extends LazyModule {
+  val node = TLClientNode(Seq(TLMasterPortParameters.v1(Seq(TLMasterParameters.v1(
+    name = params.name, sourceId = IdRange(0, params.nSources))))))
 
-class TesterReq(implicit p: Parameters) extends TesterBundle {
-  val addr = Output(UInt(tParams.addrWidth.W))
-  val data = Output(UInt(tParams.dataWidth.W))
-  val id = Output(UInt(idBits.W))
-  val is_write = Output(Bool())
-}
-
-class TesterResp(implicit p: Parameters) extends TesterBundle {
-  val data = Output(UInt(tParams.dataWidth.W))
-  val id = Output(UInt(idBits.W))
-}
-
-class TesterIO(implicit p: Parameters) extends TesterBundle {
-  val req = Flipped(new DecoupledIO(new TesterReq))
-  val resp = new ValidIO(new TesterResp)
-}
-
-class TileLinkTester(implicit p: Parameters) extends LazyModule with HasTesterParams {
-
-  val node = TLClientNode(Seq(TLMasterPortParameters.v1(
-    clients = Seq(TLMasterParameters.v1(
-    name = "tester-node",
-    sourceId = IdRange(0, tParams.maxInflight) 
-    ))
-  )))
-    
   lazy val module = new Impl
   class Impl extends LazyModuleImp(this) {
-    val io = IO(new TesterIO)
+    val io = IO(new Bundle {
+      val done  = Output(Bool())
+      val error = Output(Bool())
+    })
 
-    val (out, edge) = node.out(0)
+    val (out, edge) = node.out.head
+    val beatBytes = edge.manager.beatBytes
+    require(beatBytes <= 64, "TLT DPI carries at most 64-B beats")
 
-    io.req.ready := out.a.ready
-    out.d.ready := true.B
+    val region = params.region.getOrElse(edge.manager.managers.head.address.head)
+    require(region.contiguous, s"TLT region $region must be contiguous")
+    val mgr = edge.manager.managers.find(_.address.exists(_.overlaps(region)))
+      .getOrElse(throw new IllegalArgumentException(s"TLT region $region has no manager"))
 
-    out.a.valid := io.req.valid
-    // First arg is the source id
-    out.a.bits := Mux(io.req.bits.is_write, 
-                    edge.Put(io.req.bits.id, io.req.bits.addr, lgBeatBytes.U, io.req.bits.data)._2,
-                    edge.Get(io.req.bits.id, io.req.bits.addr, lgBeatBytes.U)._2)
+    // Supported sizes as log2 ranges, single beat only
+    def lgRange(t: TransferSizes): String =
+      if (!t || t.min > beatBytes) "1:0" else s"${log2Ceil(t.min)}:${log2Ceil(t.max min beatBytes)}"
+    val config = (Seq(
+      "base"       -> f"0x${region.base}%x",
+      "span"       -> f"0x${region.mask + 1}%x",
+      "beat"       -> beatBytes.toString,
+      "sources"    -> params.nSources.toString,
+      "get"        -> lgRange(mgr.supportsGet),
+      "putfull"    -> lgRange(mgr.supportsPutFull),
+      "putpartial" -> lgRange(mgr.supportsPutPartial)
+    ) ++ params.defaults).map { case (k, v) => s"$k=$v" }.mkString(",")
 
-    io.resp.valid     := out.d.valid
-    io.resp.bits.data := out.d.bits.data
-    io.resp.bits.id   := out.d.bits.source
+    val driver = Module(new TLTDriver(port, config,
+      edge.bundle.addressBits, edge.bundle.sizeBits, edge.bundle.sourceBits, edge.bundle.dataBits))
+    driver.io.clock := clock
+    driver.io.reset := reset.asBool
+
+    driver.io.a_ready     := out.a.ready
+    out.a.valid           := driver.io.a_valid
+    out.a.bits            := DontCare
+    out.a.bits.opcode     := driver.io.a_opcode
+    out.a.bits.param      := 0.U
+    out.a.bits.size       := driver.io.a_size
+    out.a.bits.source     := driver.io.a_source
+    out.a.bits.address    := driver.io.a_address
+    out.a.bits.mask       := driver.io.a_mask
+    out.a.bits.data       := driver.io.a_data
+    out.a.bits.corrupt    := false.B
+
+    out.d.ready           := driver.io.d_ready
+    driver.io.d_valid     := out.d.valid
+    driver.io.d_opcode    := out.d.bits.opcode
+    driver.io.d_param     := out.d.bits.param
+    driver.io.d_size      := out.d.bits.size
+    driver.io.d_source    := out.d.bits.source
+    driver.io.d_denied    := out.d.bits.denied
+    driver.io.d_corrupt   := out.d.bits.corrupt
+    driver.io.d_data      := out.d.bits.data
+
+    io.done  := driver.io.done
+    io.error := driver.io.error
   }
 }
